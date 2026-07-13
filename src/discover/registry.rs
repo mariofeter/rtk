@@ -563,7 +563,13 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
-    let sudo_bin = rtk_self_bin();
+    // The absolute path is only needed for sudo-prefixed rewrites; skip the
+    // `current_exe()` lookup entirely for the common (non-sudo) case.
+    let sudo_bin = if cmd.contains("sudo") {
+        rtk_self_bin()
+    } else {
+        "rtk".to_string()
+    };
     rewrite_command_with_bin(cmd, excluded, transparent_prefixes, &sudo_bin)
 }
 
@@ -634,6 +640,9 @@ fn prefix_has_sudo(env_prefix: &str) -> bool {
 /// The wrapper is either leading (`rtk docker ps`) or sits just after transparent
 /// prefixes that were re-prepended during recursion (`noglob rtk git status`).
 /// A `bin` of `"rtk"` is a no-op, preserving legacy behaviour for tests.
+///
+/// `bin` is emitted unquoted, matching how the rest of the rewriter renders
+/// commands; an `rtk` install path containing spaces is not supported.
 fn substitute_rtk_wrapper(rewritten: &str, bin: &str) -> String {
     if bin == "rtk" {
         return rewritten.to_string();
