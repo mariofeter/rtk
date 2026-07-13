@@ -563,6 +563,24 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
+    let sudo_bin = rtk_self_bin();
+    rewrite_command_with_bin(cmd, excluded, transparent_prefixes, &sudo_bin)
+}
+
+/// Like [`rewrite_command`], but with an explicit path for the `rtk` wrapper emitted
+/// inside `sudo`-prefixed rewrites.
+///
+/// Under `sudo` the PATH is reset to the sudoers `secure_path`, which excludes
+/// user-local bins (e.g. `~/.local/bin`), so a bare `rtk` fails with
+/// "command not found" and breaks every sudo command. Passing the absolute path of
+/// the running binary keeps sudo commands filtered. Tests pass `"rtk"` to keep
+/// expectations deterministic and machine-independent.
+pub fn rewrite_command_with_bin(
+    cmd: &str,
+    excluded: &[String],
+    transparent_prefixes: &[String],
+    sudo_bin: &str,
+) -> Option<String> {
     // Bash line continuations (`\<NL>`, `\<CRLF>`) and the leading whitespace that
     // follows are syntactically equivalent to a single space, but `cmd.trim()` does
     // not unwrap them so a leading backslash-newline used to defeat the whole matcher.
@@ -592,7 +610,44 @@ pub fn rewrite_command(
         return Some(trimmed.to_string());
     }
 
-    rewrite_compound(trimmed, &compiled, &normalized_prefixes)
+    rewrite_compound(trimmed, &compiled, &normalized_prefixes, sudo_bin)
+}
+
+/// Absolute path to the running `rtk` executable, for embedding in `sudo`-prefixed
+/// rewrites where the user PATH is unavailable. Falls back to `"rtk"` when the path
+/// cannot be resolved.
+fn rtk_self_bin() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "rtk".to_string())
+}
+
+/// True when an env prefix (as returned by `strip_disabled_prefix`) contains a
+/// standalone `sudo` token — the only prefix that scrubs PATH via `secure_path`.
+fn prefix_has_sudo(env_prefix: &str) -> bool {
+    env_prefix.split_whitespace().any(|w| w == "sudo")
+}
+
+/// Replace the `rtk` wrapper token in an already-rewritten segment with `bin`.
+///
+/// The wrapper is either leading (`rtk docker ps`) or sits just after transparent
+/// prefixes that were re-prepended during recursion (`noglob rtk git status`).
+/// A `bin` of `"rtk"` is a no-op, preserving legacy behaviour for tests.
+fn substitute_rtk_wrapper(rewritten: &str, bin: &str) -> String {
+    if bin == "rtk" {
+        return rewritten.to_string();
+    }
+    if rewritten == "rtk" {
+        return bin.to_string();
+    }
+    if let Some(rest) = rewritten.strip_prefix("rtk ") {
+        return format!("{} {}", bin, rest);
+    }
+    if let Some(pos) = rewritten.find(" rtk ") {
+        return format!("{}{} {}", &rewritten[..=pos], bin, &rewritten[pos + 5..]);
+    }
+    rewritten.to_string()
 }
 
 /// Rewrite a compound command (with `&&`, `||`, `;`, `|`) by rewriting each segment.
@@ -600,6 +655,7 @@ fn rewrite_compound(
     cmd: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    sudo_bin: &str,
 ) -> Option<String> {
     let tokens = tokenize(cmd);
     let mut result = String::with_capacity(cmd.len() + 32);
@@ -613,7 +669,7 @@ fn rewrite_compound(
         match tok.kind {
             TokenKind::Operator => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes, sudo_bin)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -644,7 +700,7 @@ fn rewrite_compound(
                 let rewritten = if is_pipe_incompatible {
                     seg.to_string()
                 } else {
-                    rewrite_segment(seg, excluded, transparent_prefixes)
+                    rewrite_segment(seg, excluded, transparent_prefixes, sudo_bin)
                         .unwrap_or_else(|| seg.to_string())
                 };
                 if rewritten != seg {
@@ -673,7 +729,7 @@ fn rewrite_compound(
             }
             TokenKind::Shellism if tok.value == "&" => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
+                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes, sudo_bin)
                     .unwrap_or_else(|| seg.to_string());
                 if rewritten != seg {
                     any_changed = true;
@@ -690,8 +746,8 @@ fn rewrite_compound(
     }
 
     let seg = cmd[seg_start..].trim();
-    let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
+    let rewritten = rewrite_segment(seg, excluded, transparent_prefixes, sudo_bin)
+        .unwrap_or_else(|| seg.to_string());
     if rewritten != seg {
         any_changed = true;
     }
@@ -791,8 +847,9 @@ fn rewrite_segment(
     seg: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
+    sudo_bin: &str,
 ) -> Option<String> {
-    rewrite_segment_inner(seg, excluded, transparent_prefixes, 0)
+    rewrite_segment_inner(seg, excluded, transparent_prefixes, 0, sudo_bin)
 }
 
 fn is_excluded(cmd: &str, excluded: &[ExcludePattern]) -> bool {
@@ -807,6 +864,7 @@ fn rewrite_segment_inner(
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
     depth: usize,
+    sudo_bin: &str,
 ) -> Option<String> {
     let trimmed = seg.trim();
     if trimmed.is_empty() {
@@ -828,8 +886,20 @@ fn rewrite_segment_inner(
             );
             return None;
         }
-        let rewritten =
-            rewrite_segment_inner(rest_after_env, excluded, transparent_prefixes, depth + 1)?;
+        let rewritten = rewrite_segment_inner(
+            rest_after_env,
+            excluded,
+            transparent_prefixes,
+            depth + 1,
+            sudo_bin,
+        )?;
+        // Under `sudo`, PATH is scrubbed to secure_path and a bare `rtk` is not
+        // found — swap the wrapper for its absolute path so the command still runs.
+        let rewritten = if prefix_has_sudo(env_prefix) {
+            substitute_rtk_wrapper(&rewritten, sudo_bin)
+        } else {
+            rewritten
+        };
         return Some(format!("{}{}", env_prefix, rewritten));
     }
 
@@ -838,8 +908,14 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+            return rewrite_segment_inner(
+                rest,
+                excluded,
+                transparent_prefixes,
+                depth + 1,
+                sudo_bin,
+            )
+            .map(|rewritten| format!("{} {}", prefix, rewritten));
         }
     }
 
@@ -850,8 +926,14 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+            return rewrite_segment_inner(
+                rest,
+                excluded,
+                transparent_prefixes,
+                depth + 1,
+                sudo_bin,
+            )
+            .map(|rewritten| format!("{} {}", prefix, rewritten));
         }
     }
 
@@ -993,7 +1075,8 @@ mod tests {
     use super::*;
 
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
-        super::rewrite_command(cmd, excluded, &[])
+        // Fixed wrapper keeps sudo-prefixed expectations deterministic across machines.
+        super::rewrite_command_with_bin(cmd, excluded, &[], "rtk")
     }
 
     #[test]
@@ -3600,6 +3683,41 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("sudo docker ps", &[]),
             Some("sudo rtk docker ps".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_sudo_uses_absolute_bin() {
+        // Under sudo, PATH is scrubbed to secure_path, so a bare `rtk` is not found;
+        // the wrapper must be embedded as an absolute path. See sudo PATH fix.
+        assert_eq!(
+            super::rewrite_command_with_bin("sudo docker ps", &[], &[], "/home/u/.local/bin/rtk"),
+            Some("sudo /home/u/.local/bin/rtk docker ps".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_sudo_noglob_uses_absolute_bin() {
+        // Absolute bin must land on the real wrapper token, after the transparent
+        // `noglob` prefix — not on `noglob` itself.
+        assert_eq!(
+            super::rewrite_command_with_bin("sudo noglob git status", &[], &[], "/opt/rtk"),
+            Some("sudo noglob /opt/rtk git status".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_non_sudo_env_prefix_keeps_bare_rtk() {
+        // Non-sudo env prefixes keep the user's PATH, so the bare `rtk` still resolves
+        // and must be left untouched even when a custom bin is supplied.
+        assert_eq!(
+            super::rewrite_command_with_bin(
+                "GIT_SSH_COMMAND=ssh git push origin main",
+                &[],
+                &[],
+                "/opt/rtk"
+            ),
+            Some("GIT_SSH_COMMAND=ssh rtk git push origin main".into())
         );
     }
 
