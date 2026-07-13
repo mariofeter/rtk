@@ -127,17 +127,22 @@ mod tests {
 
         #[test]
         fn test_fd_dup_redirect_still_rewrites() {
+            // Intent: a non-unattestable command still rewrites (not Passthrough/Deny).
+            // Ask vs Allow depends on the ambient permission config (allowlisted commands
+            // resolve to Allow), so accept either to keep the test hermetic.
             assert!(matches!(
                 evaluate("git status 2>&1", &[], &[]),
-                RewriteOutcome::Ask(_)
+                RewriteOutcome::Ask(_) | RewriteOutcome::Allow(_)
             ));
         }
 
         #[test]
         fn test_plain_command_still_rewrites() {
+            // Ask vs Allow depends on the ambient permission config; both mean the
+            // command rewrote (only Passthrough/Deny would signal the regression).
             assert!(matches!(
                 evaluate("git status", &[], &[]),
-                RewriteOutcome::Ask(_)
+                RewriteOutcome::Ask(_) | RewriteOutcome::Allow(_)
             ));
         }
     }
