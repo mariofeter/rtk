@@ -563,24 +563,27 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
-    // The absolute path is only needed for sudo-prefixed rewrites; skip the
-    // `current_exe()` lookup entirely for the common (non-sudo) case.
+    // The wrapper is only relevant for sudo-prefixed rewrites; skip the filesystem
+    // checks entirely for the common (non-sudo) case.
     let sudo_bin = if cmd.contains("sudo") {
-        rtk_self_bin()
+        resolve_sudo_bin()
     } else {
         "rtk".to_string()
     };
     rewrite_command_with_bin(cmd, excluded, transparent_prefixes, &sudo_bin)
 }
 
-/// Like [`rewrite_command`], but with an explicit path for the `rtk` wrapper emitted
-/// inside `sudo`-prefixed rewrites.
+/// Like [`rewrite_command`], but with an explicit value for the `rtk` wrapper used
+/// inside `sudo`-prefixed rewrites:
+/// - a path (`"rtk"` or an absolute path) — emit it as the wrapper;
+/// - `""` (empty) — the running `rtk` is not safe to run as root, so leave
+///   sudo-prefixed commands unrewritten (pass them through raw).
 ///
 /// Under `sudo` the PATH is reset to the sudoers `secure_path`, which excludes
-/// user-local bins (e.g. `~/.local/bin`), so a bare `rtk` fails with
-/// "command not found" and breaks every sudo command. Passing the absolute path of
-/// the running binary keeps sudo commands filtered. Tests pass `"rtk"` to keep
-/// expectations deterministic and machine-independent.
+/// user-local bins (e.g. `~/.local/bin`). A bare `rtk` there fails with "command
+/// not found"; an absolute path fixes that but runs the binary as root, so it is
+/// only used when the binary is root-owned (see [`resolve_sudo_bin`]). Tests pass
+/// `"rtk"` for deterministic, machine-independent expectations.
 pub fn rewrite_command_with_bin(
     cmd: &str,
     excluded: &[String],
@@ -619,14 +622,34 @@ pub fn rewrite_command_with_bin(
     rewrite_compound(trimmed, &compiled, &normalized_prefixes, sudo_bin)
 }
 
-/// Absolute path to the running `rtk` executable, for embedding in `sudo`-prefixed
-/// rewrites where the user PATH is unavailable. Falls back to `"rtk"` when the path
-/// cannot be resolved.
-fn rtk_self_bin() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "rtk".to_string())
+/// Resolve the wrapper to embed in `sudo`-prefixed rewrites.
+///
+/// Returns the absolute path of the running `rtk` **only when it is safe to run as
+/// root** — the binary and every ancestor directory are root-owned and not writable
+/// by group/other. Otherwise returns `""`, signalling the caller to leave sudo
+/// commands unrewritten rather than run a user-writable binary as root (which would
+/// defeat sudo's `secure_path` protection). Also `""` when the path is unknown.
+fn resolve_sudo_bin() -> String {
+    match std::env::current_exe() {
+        Ok(path) if path_is_root_safe(&path) => path.display().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// True when `path` and all its ancestor directories are owned by root (uid 0) and
+/// not writable by group or other — the condition under which running it as root
+/// cannot be hijacked by the invoking (non-root) user.
+fn path_is_root_safe(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        match std::fs::metadata(p) {
+            Ok(md) if md.uid() == 0 && (md.mode() & 0o022) == 0 => {}
+            _ => return false,
+        }
+        cursor = p.parent();
+    }
+    true
 }
 
 /// True when an env prefix (as returned by `strip_disabled_prefix`) contains a
@@ -895,6 +918,13 @@ fn rewrite_segment_inner(
             );
             return None;
         }
+        let is_sudo = prefix_has_sudo(env_prefix);
+        // Empty `sudo_bin` means the running rtk is not safe to execute as root
+        // (see `resolve_sudo_bin`): leave the sudo command unrewritten instead of
+        // running a user-writable binary as root.
+        if is_sudo && sudo_bin.is_empty() {
+            return None;
+        }
         let rewritten = rewrite_segment_inner(
             rest_after_env,
             excluded,
@@ -903,8 +933,8 @@ fn rewrite_segment_inner(
             sudo_bin,
         )?;
         // Under `sudo`, PATH is scrubbed to secure_path and a bare `rtk` is not
-        // found — swap the wrapper for its absolute path so the command still runs.
-        let rewritten = if prefix_has_sudo(env_prefix) {
+        // found — swap the wrapper for its absolute (root-owned) path so it runs.
+        let rewritten = if is_sudo {
             substitute_rtk_wrapper(&rewritten, sudo_bin)
         } else {
             rewritten
@@ -3727,6 +3757,21 @@ mod tests {
                 "/opt/rtk"
             ),
             Some("GIT_SSH_COMMAND=ssh rtk git push origin main".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_sudo_passthrough_when_bin_unsafe() {
+        // Empty bin => the running rtk is not root-safe => sudo commands are left
+        // unrewritten (passed through raw) instead of running rtk as root.
+        assert_eq!(
+            super::rewrite_command_with_bin("sudo docker ps", &[], &[], ""),
+            None
+        );
+        // A non-sudo command is unaffected by the empty bin.
+        assert_eq!(
+            super::rewrite_command_with_bin("docker ps", &[], &[], ""),
+            Some("rtk docker ps".into())
         );
     }
 
